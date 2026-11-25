@@ -4,9 +4,12 @@ import { loadPhoto } from '../photos.js';
 import FacePhoto from './FacePhoto.jsx';
 import PhotoCropper from './PhotoCropper.jsx';
 import { rememberLink } from '../link.js';
+import GroupPhotoUpload from './GroupPhotoUpload.jsx';
+import DraftNamer, { DraftPhoto } from './DraftNamer.jsx';
 
 // Admin-only manager for a photo game. Three things live here:
-//   Students   add, rename, re-crop / replace the photo, remove
+//   Students   add from group photos (faces wait in Needs names until named),
+//              add one, rename, re-crop / replace the photo, remove
 //   People     take someone off the leaderboard
 //   Admin PIN  change the PIN that opens this screen
 // Every change saves on its own and applies to everyone right away.
@@ -14,10 +17,39 @@ export default function ManageStudents({ game, pairs, user, onChanged, onClose }
   const [section, setSection] = useState('students'); // students | people | pin
   const [editing, setEditing] = useState(null);       // null | { id, name } (id null = new)
   const [notice, setNotice] = useState('');
+  const [drafts, setDrafts] = useState(null);       // faces waiting for a name
+  const [flow, setFlow] = useState(null);           // null | { kind: 'upload' } | { kind: 'name', startId }
+
+  async function loadDrafts() {
+    try {
+      const { drafts } = await api.get(`/api/games/${game.id}/drafts`);
+      setDrafts(drafts || []);
+    } catch { setDrafts(d => d || []); }
+  }
+  useEffect(() => { loadDrafts(); }, [game.id]);
 
   function flash(msg) {
     setNotice(msg);
     setTimeout(() => setNotice(n => (n === msg ? '' : n)), 2500);
+  }
+
+  if (flow?.kind === 'upload') {
+    return (
+      <Sheet title="Add from group photos" onClose={async () => { await loadDrafts(); setFlow(null); }} closeLabel="Back">
+        <GroupPhotoUpload game={game} onDone={async () => {
+          await loadDrafts(); setFlow({ kind: 'name', startId: null });
+        }} />
+      </Sheet>
+    );
+  }
+  if (flow?.kind === 'name') {
+    return (
+      <Sheet title="Needs names" onClose={() => { setFlow(null); onChanged(); }} closeLabel="Back">
+        <DraftNamer game={game} drafts={drafts || []} startId={flow.startId}
+          onChanged={async () => { await Promise.all([loadDrafts(), onChanged()]); }}
+          onClose={() => setFlow(null)} />
+      </Sheet>
+    );
   }
 
   if (editing) {
@@ -49,8 +81,30 @@ export default function ManageStudents({ game, pairs, user, onChanged, onClose }
 
       {section === 'students' && (
         <>
-          <button className="btn btn-primary add-student" onClick={() => setEditing({ id: null, name: '' })}>
-            + Add a student
+          {drafts?.length ? (
+            <div className="needs-names">
+              <div className="needs-names-head">
+                <b>Needs names</b>
+                <span className="muted small">{drafts.length} {drafts.length === 1 ? 'face' : 'faces'}</span>
+              </div>
+              <div className="needs-names-grid">
+                {drafts.map(d => (
+                  <button key={d.id} className="needs-names-face" aria-label="Name this face"
+                    onClick={() => setFlow({ kind: 'name', startId: d.id })}>
+                    <DraftPhoto game={game} draft={d} size={56} className="round" />
+                  </button>
+                ))}
+              </div>
+              <button className="btn btn-primary" onClick={() => setFlow({ kind: 'name', startId: drafts[0].id })}>
+                Start naming
+              </button>
+            </div>
+          ) : null}
+          <button className="btn btn-primary add-student" onClick={() => setFlow({ kind: 'upload' })}>
+            Add from group photos
+          </button>
+          <button className="btn btn-secondary add-student" onClick={() => setEditing({ id: null, name: '' })}>
+            + Add one student
           </button>
           <div className="muted small student-count">
             {students.length} {students.length === 1 ? 'student' : 'students'}. Tap one to edit.

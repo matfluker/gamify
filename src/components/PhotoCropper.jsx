@@ -2,13 +2,15 @@ import React, { useEffect, useRef, useState } from 'react';
 
 // Square photo cropper: drag to move, pinch or use the slider to zoom.
 // `source` is a File (a freshly chosen photo) or a URL string (the card's
-// current photo). onDone receives a 512x512 JPEG data URL.
+// current photo). onDone receives a 512x512 JPEG data URL and the crop square
+// in source-image pixels ({ x, y, size }). `initialBox` (same shape) opens the
+// cropper already framed on that square instead of centered.
 const OUT = 512;
 // High enough to pull one face out of a group photo.
 const MAX_ZOOM = 8;
 const MAX_BYTES = 280 * 1024;
 
-export default function PhotoCropper({ source, onCancel, onDone }) {
+export default function PhotoCropper({ source, initialBox, onCancel, onDone, doneLabel = 'Use this photo' }) {
   const frameRef = useRef(null);
   const loadedRef = useRef(null);
   const centeredFor = useRef(null);
@@ -72,7 +74,13 @@ export default function PhotoCropper({ source, onCancel, onDone }) {
     if (centeredFor.current !== img) {
       centeredFor.current = img;
       const s = frame / Math.min(img.w, img.h);
-      setView({ zoom: 1, x: (frame - img.w * s) / 2, y: (frame - img.h * s) / 2 });
+      if (initialBox && initialBox.size > 0) {
+        const z = Math.min(MAX_ZOOM, Math.max(1, Math.min(img.w, img.h) / initialBox.size));
+        const sc = s * z;
+        setView(clamp({ zoom: z, x: -initialBox.x * sc, y: -initialBox.y * sc }, z));
+      } else {
+        setView({ zoom: 1, x: (frame - img.w * s) / 2, y: (frame - img.h * s) / 2 });
+      }
     } else if (lastFrame.current && lastFrame.current !== frame) {
       const k = frame / lastFrame.current;
       setView(v => clamp({ ...v, x: v.x * k, y: v.y * k }));
@@ -154,7 +162,9 @@ export default function PhotoCropper({ source, onCancel, onDone }) {
         out = canvas.toDataURL('image/jpeg', quality);
       }
       if (!out.startsWith('data:image/jpeg')) throw new Error('unsupported');
-      onDone(out);
+      onDone(out, {
+        x: Math.round(-view.x / scale), y: Math.round(-view.y / scale), size: Math.round(side),
+      });
     } catch {
       setErr('Could not save that crop. Try choosing the photo again.');
       setBusy(false);
@@ -203,7 +213,7 @@ export default function PhotoCropper({ source, onCancel, onDone }) {
       <div className="crop-actions">
         <button type="button" className="btn btn-ghost" onClick={onCancel}>Cancel</button>
         <button type="button" className="btn btn-primary" onClick={finish} disabled={!img || busy || !!err}>
-          Use this photo
+          {doneLabel}
         </button>
       </div>
     </div>

@@ -15,6 +15,7 @@
   "dependencies": {
     "@parse/node-apn": "^6.5.0",
     "@supabase/supabase-js": "^2.45.4",
+    "@vladmandic/face-api": "^1.7.15",
     "cors": "^2.8.5",
     "express": "^4.21.1",
     "google-auth-library": "^9.15.1",

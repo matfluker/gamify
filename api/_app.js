@@ -20,8 +20,8 @@ const googleAuthClient = new OAuth2Client();
 
 const app = express();
 app.use(cors());
-// 1mb so a cropped card photo (a ~60KB JPEG, base64) fits comfortably.
-app.use(express.json({ limit: '1mb' }));
+// 2mb so a draft face (card crop + wider context photo, base64) fits.
+app.use(express.json({ limit: '2mb' }));
 
 // ---------------------------------------------------------------------------
 // Auth: every call carries a signed session token in `X-Session` (see
@@ -1141,7 +1141,15 @@ app.get('/api/games/:id', async (req, res) => {
         .order('sort_order', { ascending: true }),
     );
 
-    res.json({ game: publicGame(game), pairs, isAdmin: !!req.isAdmin });
+    // The admin's phone shows a "faces need names" banner.
+    let draftCount = 0;
+    if (req.isAdmin && game.kind === 'faces') {
+      const { count, error: dErr } = await supabase.from('face_drafts')
+        .select('id', { count: 'exact', head: true }).eq('game_id', id);
+      if (!dErr) draftCount = count || 0;   // table missing = no drafts yet
+    }
+
+    res.json({ game: publicGame(game), pairs, isAdmin: !!req.isAdmin, draftCount });
   } catch (e) { sendError(res, e); }
 });
 
@@ -1379,6 +1387,8 @@ app.put('/api/games/:id/pairs', async (req, res) => {
 const FACE_TERM = '(photo)';
 const REMOVED_NAME = '(removed)';
 const MIN_PIN_LENGTH = 4;
+// A 512px card crop is ~60-120KB; a draft's wider context image ~250KB.
+const MAX_PHOTO_BYTES = 400 * 1024;
 
 // Accepts a JPEG data URL (what the in-app cropper produces) and returns bare
 // base64, or throws a 400 the admin can act on.
@@ -1436,27 +1446,48 @@ app.post('/api/games/:id/students', async (req, res) => {
     const name = cleanName(req.body?.name);
     if (!name) return res.status(400).json({ error: 'Enter the student\'s name.' });
     const photo = parsePhoto(req.body?.photo);
-
-    const { data: last } = await supabase.from('pairs').select('sort_order')
-      .eq('game_id', id).order('sort_order', { ascending: false }).limit(1).maybeSingle();
-    const [pair] = await expectWrite(
-      `add student to game ${id}`,
-      1,
-      supabase.from('pairs').insert({
-        game_id: id, term: FACE_TERM, definition: name,
-        sort_order: (last?.sort_order || 0) + 1, photo_version: 1,
-      }).select('*'),
-    );
-    const { error: phErr } = await supabase.from('pair_photos')
-      .insert({ pair_id: pair.id, game_id: id, data: photo });
-    if (phErr) {
-      // Never leave a card behind without its photo.
-      await supabase.from('pairs').delete().eq('id', pair.id);
-      throw phErr;
-    }
+    const pair = await createStudent(id, name, photo);
     res.json({ pair });
   } catch (e) { sendError(res, e); }
 });
+
+// Adds a live card (name + photo as bare base64). Used by Add a student and by
+// naming a draft face.
+async function createStudent(gameId, name, photo) {
+  const { data: last } = await supabase.from('pairs').select('sort_order')
+    .eq('game_id', gameId).order('sort_order', { ascending: false }).limit(1).maybeSingle();
+  const [pair] = await expectWrite(
+    `add student to game ${gameId}`,
+    1,
+    supabase.from('pairs').insert({
+      game_id: gameId, term: FACE_TERM, definition: name,
+      sort_order: (last?.sort_order || 0) + 1, photo_version: 1,
+    }).select('*'),
+  );
+  const { error: phErr } = await supabase.from('pair_photos')
+    .insert({ pair_id: pair.id, game_id: gameId, data: photo });
+  if (phErr) {
+    // Never leave a card behind without its photo.
+    await supabase.from('pairs').delete().eq('id', pair.id);
+    throw phErr;
+  }
+  return pair;
+}
+
+// Swaps a live card's photo and bumps its version so every phone refetches it.
+async function replaceStudentPhoto(gameId, prev, photo) {
+  const { error: phErr } = await supabase.from('pair_photos').upsert(
+    { pair_id: prev.id, game_id: gameId, data: photo, updated_at: new Date().toISOString() },
+    { onConflict: 'pair_id' });
+  if (phErr) throw phErr;
+  const [pair] = await expectWrite(
+    `update photo for ${prev.id}`,
+    1,
+    supabase.from('pairs').update({ photo_version: (prev.photo_version || 0) + 1 })
+      .eq('id', prev.id).select('*'),
+  );
+  return pair;
+}
 
 // PUT /api/games/:id/students/:pairId  body: { name?, photo? }  [admin]
 app.put('/api/games/:id/students/:pairId', async (req, res) => {
@@ -1494,6 +1525,143 @@ app.put('/api/games/:id/students/:pairId', async (req, res) => {
         updatedById: new Map([[pairId, { term: prev.term, definition: name }]]),
       });
     }
+    res.json({ pair });
+  } catch (e) { sendError(res, e); }
+});
+
+// ---------------------------------------------------------------------------
+// DRAFT FACES: faces found in a group photo the admin uploaded, waiting for a
+// name. Admin only; staff never see them. Naming one makes it a live card on
+// the spot and deletes the draft.
+// ---------------------------------------------------------------------------
+
+function parseBox(input) {
+  const b = input || {};
+  const n = (v) => Math.round(Number(v));
+  const box = { x: n(b.x), y: n(b.y), size: n(b.size) };
+  if (![box.x, box.y, box.size].every(Number.isFinite) || box.size < 8 || box.x < 0 || box.y < 0) {
+    const e = new Error('That crop could not be read. Please try again.'); e.status = 400; throw e;
+  }
+  return box;
+}
+
+async function loadDraft(gameId, draftId, cols = 'id, game_id, box, created_at') {
+  if (!UUID_RE.test(draftId)) return null;
+  const { data, error } = await supabase.from('face_drafts').select(cols)
+    .eq('id', draftId).eq('game_id', gameId).maybeSingle();
+  if (error) throw error;
+  return data;
+}
+
+// GET /api/games/:id/drafts  [admin] — oldest first, no image data.
+app.get('/api/games/:id/drafts', async (req, res) => {
+  try {
+    if (!requireFacesAdmin(req, res)) return;
+    const drafts = await expectRead(
+      `load drafts for game ${req.params.id}`,
+      supabase.from('face_drafts').select('id, box, created_at')
+        .eq('game_id', req.params.id).order('created_at', { ascending: true }).order('id'),
+    );
+    res.json({ drafts });
+  } catch (e) { sendError(res, e); }
+});
+
+// POST /api/games/:id/drafts  body: { photo, context, box }  [admin]
+app.post('/api/games/:id/drafts', async (req, res) => {
+  try {
+    if (!requireFacesAdmin(req, res)) return;
+    const photo = parsePhoto(req.body?.photo);
+    const context = parsePhoto(req.body?.context);
+    const box = parseBox(req.body?.box);
+    const [draft] = await expectWrite(
+      `add draft to game ${req.params.id}`,
+      1,
+      supabase.from('face_drafts').insert({ game_id: req.params.id, photo, context, box })
+        .select('id, box, created_at'),
+    );
+    res.json({ draft });
+  } catch (e) { sendError(res, e); }
+});
+
+// GET /api/games/:id/drafts/:draftId/:which  (which = photo | context)  [admin]
+app.get('/api/games/:id/drafts/:draftId/:which(photo|context)', async (req, res) => {
+  try {
+    if (!requireFacesAdmin(req, res)) return;
+    const { id, draftId, which } = req.params;
+    const draft = await loadDraft(id, draftId, which);
+    if (!draft) return res.status(404).json({ error: 'No photo.' });
+    res.set('Content-Type', 'image/jpeg');
+    res.set('Cache-Control', 'private, no-store');
+    res.send(Buffer.from(draft[which], 'base64'));
+  } catch (e) { sendError(res, e); }
+});
+
+// PUT /api/games/:id/drafts/:draftId  body: { photo, box }  [admin] — re-crop
+app.put('/api/games/:id/drafts/:draftId', async (req, res) => {
+  try {
+    if (!requireFacesAdmin(req, res)) return;
+    const { id, draftId } = req.params;
+    const photo = parsePhoto(req.body?.photo);
+    const box = parseBox(req.body?.box);
+    const rows = await expectRead(
+      `recrop draft ${draftId}`,
+      supabase.from('face_drafts').update({ photo, box })
+        .eq('id', draftId).eq('game_id', id).select('id, box, created_at'),
+    );
+    if (!rows.length) return res.status(404).json({ error: 'That face is no longer in the list.' });
+    res.json({ draft: rows[0] });
+  } catch (e) { sendError(res, e); }
+});
+
+// DELETE /api/games/:id/drafts/:draftId  [admin] — not a student / skip
+app.delete('/api/games/:id/drafts/:draftId', async (req, res) => {
+  try {
+    if (!requireFacesAdmin(req, res)) return;
+    const { error } = await supabase.from('face_drafts').delete()
+      .eq('id', req.params.draftId).eq('game_id', req.params.id);
+    if (error) throw error;
+    res.json({ ok: true });
+  } catch (e) { sendError(res, e); }
+});
+
+// POST /api/games/:id/drafts/:draftId/publish  [admin]
+//   body: { name, keepBoth?, replacePairId? }
+// Makes the draft a live card. If a card with the same name already exists,
+// answers 409 with { duplicate: { pairId, name } } so the admin can choose:
+// keepBoth (two cards with that name), replacePairId (put this photo on the
+// existing card), or skip (DELETE the draft).
+app.post('/api/games/:id/drafts/:draftId/publish', async (req, res) => {
+  try {
+    if (!requireFacesAdmin(req, res)) return;
+    const { id, draftId } = req.params;
+    const draft = await loadDraft(id, draftId, 'id, photo');
+    if (!draft) return res.status(404).json({ error: 'That face is no longer in the list.' });
+
+    let pair;
+    if (req.body?.replacePairId) {
+      const prev = await loadLivePair(id, String(req.body.replacePairId));
+      if (!prev) return res.status(404).json({ error: 'That student is no longer in the list.' });
+      pair = await replaceStudentPhoto(id, prev, draft.photo);
+    } else {
+      const name = cleanName(req.body?.name);
+      if (!name) return res.status(400).json({ error: 'Enter the student\'s name.' });
+      if (!req.body?.keepBoth) {
+        const live = await expectRead(
+          `check names in game ${id}`,
+          supabase.from('pairs').select('id, definition').eq('game_id', id).is('deleted_at', null),
+        );
+        const same = live.find(p => p.definition.localeCompare(name, undefined, { sensitivity: 'base' }) === 0);
+        if (same) {
+          return res.status(409).json({
+            error: `There is already a card named ${same.definition}.`,
+            duplicate: { pairId: same.id, name: same.definition },
+          });
+        }
+      }
+      pair = await createStudent(id, name, draft.photo);
+    }
+    const { error: delErr } = await supabase.from('face_drafts').delete().eq('id', draftId);
+    if (delErr) throw delErr;
     res.json({ pair });
   } catch (e) { sendError(res, e); }
 });

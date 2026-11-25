@@ -304,6 +304,21 @@ create table if not exists pair_photos (
 );
 create index if not exists idx_pair_photos_game on pair_photos(game_id);
 
+-- Faces found in an uploaded group photo that the admin has not named yet.
+-- Staff never see these; naming one turns it into a live card (pairs +
+-- pair_photos) and deletes the draft. photo is the 512px card crop; context
+-- is a wider square around it (so the crop can be fixed later without the
+-- original group photo); box is the card crop inside context, in pixels.
+create table if not exists face_drafts (
+  id          uuid primary key default gen_random_uuid(),
+  game_id     uuid not null references games(id) on delete cascade,
+  photo       text not null,
+  context     text not null,
+  box         jsonb not null,
+  created_at  timestamptz not null default now()
+);
+create index if not exists idx_face_drafts_game on face_drafts(game_id, created_at);
+
 -- Failed passcode attempts, for throttling guesses.
 create table if not exists login_attempts (
   id          bigserial primary key,
@@ -330,6 +345,7 @@ alter table daily_rank_snapshots enable row level security;
 alter table activity_log         enable row level security;
 alter table email_otp_codes      enable row level security;
 alter table pair_photos          enable row level security;
+alter table face_drafts          enable row level security;
 alter table login_attempts       enable row level security;
 -- Views run as their owner and would bypass RLS, so take the totals view away
 -- from the public roles explicitly.

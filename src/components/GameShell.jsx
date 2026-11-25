@@ -39,6 +39,7 @@ export default function GameShell({ user, gameId, onSwitchGame, onLogout }) {
   const [game, setGame] = useState(null);
   const [pairs, setPairs] = useState([]);
   const [isAdmin, setIsAdmin] = useState(false);
+  const [draftCount, setDraftCount] = useState(0);
   // Leaderboard is the landing tab so users open straight into the rankings.
   const [tab, setTab] = useState('leaderboard');
   const [navOpen, setNavOpen] = useState(false);
@@ -88,7 +89,8 @@ export default function GameShell({ user, gameId, onSwitchGame, onLogout }) {
   async function loadGame() {
     setErr('');
     try {
-      const { game, pairs, isAdmin } = await api.get(`/api/games/${gameId}`);
+      const { game, pairs, isAdmin, draftCount } = await api.get(`/api/games/${gameId}`);
+      setDraftCount(draftCount || 0);
       if (game.kind === 'faces') {
         // Versions must be in place before any photo renders.
         setPhotoVersions(pairs || []);
@@ -259,6 +261,12 @@ export default function GameShell({ user, gameId, onSwitchGame, onLogout }) {
       </aside>
 
       <main className="content">
+        {isAdmin && isFaces && draftCount > 0 && !showEditPairs ? (
+          <button className="needs-names-banner" onClick={() => setShowEditPairs(true)}>
+            {draftCount === 1 ? '1 face needs a name' : `${draftCount} faces need names`}
+            <span>Name them</span>
+          </button>
+        ) : null}
         {tab==='flashcards'  && <FlashcardsTab game={game} pairs={pairs}
                                   onGoLearn={() => setTab('learn')} />}
         {tab==='profile'     && <ProfileTab user={user} game={game} />}
